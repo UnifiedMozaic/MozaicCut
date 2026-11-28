@@ -41,7 +41,7 @@ import {
 import { T3Atlas, T3Work, T3Layer, t3AtlasNew, t3AtlasClear, t3AtlasPut, t3WorkNew, t3RenderModels } from "../effects/threed/t3render.um";
 import { T3Mesh, T3Model, t3ObjParse } from "../effects/threed/t3mesh.um";
 import { T3L_OX, T3L_OY, T3L_Z, T3L_RX, T3L_RY, T3L_RZ, T3L_SCALE, T3L_ANCHOR } from "../effects/threed/t3parse.um";
-import { T3Track, t3TrackConst, t3TrackEval, t3TrackEvalC, t3TrackMoves } from "../effects/threed/t3anim.um";
+import { T3Track, t3TrackConst, t3TrackClone, t3TrackEval, t3TrackEvalC, t3TrackMoves } from "../effects/threed/t3anim.um";
 import { t3SinDeg, t3CosDeg } from "../effects/threed/t3math.um";
 import {
   ExprVal, ExprScene, ExprCtx, exprSceneNew, exprSceneSetAudio, exprLayerNew, exprEnvSlot, exprScenePut, exprLayerGet, exprCtxNew, exprEvalFull, exprNum,
@@ -2600,6 +2600,10 @@ function put3dLayer(
   if (alpha <= 0) {
     return;
   }
+  if (c.kind == KIND_TEXT && taClipAnimated(c)) {
+    put3dAnimText(mut layers, c, p, idx, lt, font, alpha, mut rc, reg);
+    return;
+  }
   const r = clipLayerRect(c, media[idx], p, font, idx, lt, mut rc, reg);
   if (!r.ok) {
     return;
@@ -2642,6 +2646,77 @@ function put3dLayer(
     layers.push({ slot, spec: copyLayer3d(c.d3), baseX: (r.x as f64) + (r.w as f64) / 2, baseY: (r.y as f64) + (r.h as f64) / 2, start: c.at, alpha });
   }
   giveV4(mut rc, own layer);
+}
+
+// テキストアニメーター（anim=）のある文字の 3D の層。字ごとに動かした層（マスク・効果も掛ける）をアトラスに入れる。
+// 回転・拡大の中心は、2D と同じく動かす前の文字の四角の中央にする（字が動いても中心がずれないように、層の中央との差を基準点に足す）。
+function put3dAnimText(
+  layers: mut T3Layer[], c: Clip, p: Project, idx: usize, lt: f64, font: Font, alpha: f32, rc: mut RenderCache, reg: FxReg,
+): void {
+  const base = textClipRect(c, p, font, mut rc.text);
+  if (base.w <= 0 || base.h <= 0) {
+    return;
+  }
+  const pcx = (base.x as f64) + (base.w as f64) / 2.0;
+  const pcy = (base.y as f64) + (base.h as f64) / 2.0;
+  let st = taStyleFromClip(c);
+  st.dur = clipInnerDur(c);
+  let lo = taRenderLayer(p.width, p.height, st, taClipSpec(c, p), font, clipInnerTime(c, lt), mut rc.ta);
+  if (lo.w <= 0 || lo.h <= 0) {
+    return;
+  }
+  const n = (lo.w * lo.h) as u32;
+  if (c.masks.length > 0) {
+    while (rc.masks.length <= idx) {
+      rc.masks.push(mblNewMaskCache());
+    }
+    if (mblBuildMaskCached(mut rc.masks[idx], c.masks, lo.w, lo.h)) {
+      dispatch(mblApplyMask, n, mut lo.layer, rc.masks[idx].mask);
+    }
+  }
+  // 基準点に「文字の四角の中央 − 層の中央」を足す（余白は左右・上下に同じだけ足すので、層の中央は変わらない）
+  let sp = copyLayer3d(c.d3);
+  const dx = pcx - ((lo.x as f64) + (lo.w as f64) / 2.0);
+  const dy = pcy - ((lo.y as f64) + (lo.h as f64) / 2.0);
+  const an = t3TrackClone(sp.tracks[T3L_ANCHOR as usize]);
+  if (an.ts.length == 0) {
+    sp.tracks[T3L_ANCHOR as usize] = t3TrackConst2(dx, dy);
+  } else {
+    // 数だけの基準点（dims 1）は横と縦に同じ値なので、2 つの値に広げてから足す
+    const d = an.dims as usize;
+    let vs: f64[] = [];
+    for (let k: usize = 0; k < an.ts.length; k++) {
+      let vy = an.vs[k * d];
+      if (d >= 2) {
+        vy = an.vs[k * d + 1];
+      }
+      vs.push(an.vs[k * d] + dx);
+      vs.push(vy + dy);
+    }
+    sp.tracks[T3L_ANCHOR as usize] = { dims: 2, ts: an.ts.clone(), vs, hold: an.hold.clone(), ein: an.ein.clone(), eout: an.eout.clone(), stat: an.stat };
+  }
+  const pad = clipFxReach(c, reg);
+  if (c.fx.length > 0 && pad > 0) {
+    const pw = lo.w + 2 * pad;
+    const ph = lo.h + 2 * pad;
+    const pn = (pw * ph) as u32;
+    let big = takeV4(mut rc, pn);
+    let tmp = takeV4(mut rc, pn);
+    dispatch(padCopy, pn, mut big.b, lo.layer, pw as u32, lo.w, lo.h, pad);
+    applyClipFxTmpReg(mut big.b, mut tmp.b, c, pw as u32, ph as u32, reg);
+    const slot = t3AtlasPut(mut rc.t3atlas, big.b, pw, ph);
+    giveV4(mut rc, own big);
+    giveV4(mut rc, own tmp);
+    layers.push({ slot, spec: sp, baseX: pcx, baseY: pcy, start: c.at, alpha });
+    return;
+  }
+  if (c.fx.length > 0) {
+    let tmp = takeV4(mut rc, n);
+    applyClipFxTmpReg(mut lo.layer, mut tmp.b, c, lo.w as u32, lo.h as u32, reg);
+    giveV4(mut rc, own tmp);
+  }
+  const slot = t3AtlasPut(mut rc.t3atlas, lo.layer, lo.w, lo.h);
+  layers.push({ slot, spec: sp, baseX: pcx, baseY: pcy, start: c.at, alpha });
 }
 
 // model の行の .obj を読む（読んだものは rc に置いて使い回す）。rc.meshes の番号を返す。読めなくても置く（ok が false）。
