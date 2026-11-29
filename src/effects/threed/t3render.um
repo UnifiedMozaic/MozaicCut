@@ -425,6 +425,13 @@ export struct T3Atlas {
   // このコマで、上限のため縮めて入れたレイヤーの数と、入らなかったレイヤーの数（t3AtlasClear で 0 に戻す）
   reduced: i32;
   dropped: i32;
+  // コマをまたいで残す層（中身が変わらない画像など）。アトラスの先頭 keep texel に並べ、t3AtlasClear でも消さない。
+  // keys / slots / ends（その層の終わりの texel）/ hit（このコマで使ったか）は同じ番号で対応する。
+  keys: string[];
+  slots: T3Slot[];
+  ends: u32[];
+  hit: bool[];
+  keep: u32;
 }
 
 // capacity は texel の数（t3AtlasEstimate で見積もる）。使っていくうちに足りなくなれば倍に広げる（上限は max）。
@@ -436,7 +443,41 @@ export function t3AtlasNew(capacity: u32): T3Atlas {
   if (cap > T3_ATLAS_MAX_DEFAULT) {
     cap = T3_ATLAS_MAX_DEFAULT;
   }
-  return { px: new RacyBuffer<u32>(cap), used: 0, max: T3_ATLAS_MAX_DEFAULT, reduced: 0, dropped: 0 };
+  return {
+    px: new RacyBuffer<u32>(cap), used: 0, max: T3_ATLAS_MAX_DEFAULT, reduced: 0, dropped: 0,
+    keys: [], slots: [], ends: [], hit: [], keep: 0,
+  };
+}
+
+// 残した層を key で探す（見つかれば、このコマで使った印を付けて番号を返す。なければ −1）。
+export function t3AtlasFind(a: mut T3Atlas, key: string): i64 {
+  for (let k: usize = 0; k < a.keys.length; k++) {
+    if (a.keys[k] == key) {
+      a.hit[k] = true;
+      return k as i64;
+    }
+  }
+  return -1;
+}
+
+export function t3AtlasSlotAt(a: T3Atlas, k: i64): T3Slot {
+  const s = a.slots[k as usize];
+  return { off: s.off, w: s.w, h: s.h, levels: s.levels, base: s.base };
+}
+
+// t3AtlasPut と同じに入れ、できればコマをまたいで残す（key で t3AtlasFind できるようにする）。
+// 残せるのは、このコマでまだ残さない層を入れていないとき（アトラスの先頭に続けて並べられるとき）だけ。
+export function t3AtlasPutKeep(a: mut T3Atlas, key: string, layer: Buffer<vec4<f32>>, w: i32, h: i32): T3Slot {
+  const canKeep = a.used == a.keep;
+  const s = t3AtlasPut(mut a, layer, w, h);
+  if (canKeep && s.levels > 0) {
+    a.keys.push(key.clone());
+    a.slots.push({ off: s.off, w: s.w, h: s.h, levels: s.levels, base: s.base });
+    a.ends.push(a.used);
+    a.hit.push(true);
+    a.keep = a.used;
+  }
+  return s;
 }
 
 // 上限を変える（GPU の maxStorageBufferBindingSize / 4 以下にする）。
@@ -449,9 +490,27 @@ export function t3AtlasEstimate(w: i32, h: i32): u32 {
   return t3LevelsTexels(w, h, 0, t3MipLevels(w, h));
 }
 
-// 中身を捨てる（確保は残す。毎コマ使い回す）
+// 中身を捨てる（確保は残す。毎コマ使い回す）。残した層は、前のコマで使ったものが先頭から続く所までを残す
+// （使わなかった層とその後ろは捨てる。並びに隙間を作らないため）。
 export function t3AtlasClear(a: mut T3Atlas): void {
-  a.used = 0;
+  let n: usize = 0;
+  while (n < a.keys.length && a.hit[n]) {
+    n++;
+  }
+  while (a.keys.length > n) {
+    a.keys.pop();
+    a.slots.pop();
+    a.ends.pop();
+    a.hit.pop();
+  }
+  a.keep = 0;
+  if (n > 0) {
+    a.keep = a.ends[n - 1];
+  }
+  for (let k: usize = 0; k < n; k++) {
+    a.hit[k] = false;
+  }
+  a.used = a.keep;
   a.reduced = 0;
   a.dropped = 0;
 }

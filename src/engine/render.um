@@ -11,7 +11,7 @@ import { GradeCache, newGradeCache, gradeCacheFrame, gradeLayer, clipGraded, gra
 import { ffEnabled } from "./ffmpeg.um";
 import {
   MediaSource, MEDIA_OPEN_BEST, MEDIA_OPEN_INFO, MEDIA_IMAGE, MEDIA_BACKEND_FFMPEG, mediaImageShareKey, MEDIA_NONE, mediaOpenClip, mediaClipKey, mediaTake, mediaNone, mediaFrameAt, mediaReadFrame, mediaRelease,
-  mediaYuvK1, mediaYuvK2, mediaProbeSources,
+  mediaYuvK1, mediaYuvK2, mediaProbeSources, mediaSpec,
 } from "./media.um";
 import {
   Project, Clip, Probe, Diag, FxUse, KIND_VIDEO, KIND_IMAGE, KIND_TEXT, KIND_COLOR, KIND_SHAPE, KIND_PARTICLES, KIND_COMP, KIND_SPECTRUM, KIND_MODEL, UNSET, POS_CENTER, clipPos, clipInnerTime, clipInnerDur,
@@ -38,10 +38,10 @@ import {
   PtCache, PtDiag, PtSpec, ptNewCache, ptCacheFrame, ptSpecFromKv, ptResolveSpec, ptCacheNeedsLayer, ptCacheSetLayer, ptCacheDraw,
   ptCacheDrawLayer, ptAddLayer, PT_EMIT_LAYER, PT_BLEND_ADD,
 } from "../effects/particles/particles.um";
-import { T3Atlas, T3Work, T3Layer, t3AtlasNew, t3AtlasClear, t3AtlasPut, t3WorkNew, t3RenderModels } from "../effects/threed/t3render.um";
+import { T3Atlas, T3Work, T3Layer, t3AtlasNew, t3AtlasClear, t3AtlasPut, t3AtlasPutKeep, t3AtlasFind, t3AtlasSlotAt, t3WorkNew, t3RenderModels } from "../effects/threed/t3render.um";
 import { T3Mesh, T3Model, t3ObjParse } from "../effects/threed/t3mesh.um";
 import { T3L_OX, T3L_OY, T3L_Z, T3L_RX, T3L_RY, T3L_RZ, T3L_SCALE, T3L_ANCHOR } from "../effects/threed/t3parse.um";
-import { T3Track, t3TrackConst, t3TrackEval, t3TrackEvalC, t3TrackMoves } from "../effects/threed/t3anim.um";
+import { T3Track, t3TrackConst, t3TrackClone, t3TrackEval, t3TrackEvalC, t3TrackMoves } from "../effects/threed/t3anim.um";
 import { t3SinDeg, t3CosDeg } from "../effects/threed/t3math.um";
 import {
   ExprVal, ExprScene, ExprCtx, exprSceneNew, exprSceneSetAudio, exprLayerNew, exprEnvSlot, exprScenePut, exprLayerGet, exprCtxNew, exprEvalFull, exprNum,
@@ -352,7 +352,8 @@ export function loadMediaFor(p: Project, cache: string, mode: i32): MediaSource[
     if (kind == KIND_IMAGE && mode != MEDIA_OPEN_INFO) {
       const j = mediaShareOf(p, out, i);
       if (j >= 0) {
-        out.push(mediaShared(p, cache, i, j));
+        const sm = mediaShared(out, j);
+        out.push(sm);
         continue;
       }
     }
@@ -380,9 +381,12 @@ function mediaShareOf(p: Project, out: MediaSource[], i: usize): i64 {
   return -1;
 }
 
-// 画素を j の素材から借りる画像の素材（大きさなどの情報だけを開く。画素は展開しない）。
-function mediaShared(p: Project, cache: string, i: usize, j: i64): MediaSource {
-  let m = mediaOpenClip(p, cache, i, KIND_IMAGE, MEDIA_OPEN_INFO);
+// 画素を j の素材から借りる画像の素材。大きさなどの情報は j の写しを使う（同じファイル・同じ置き方なので同じ値）。
+// ファイルを開き直さない（大きな PNG は情報を読むだけでも展開が走り、1 枚 0.3 秒ほどかかる。同じ絵の行が 100 を超えると
+// 書き出しの始めに数十秒待つことになる）。
+function mediaShared(out: MediaSource[], j: i64): MediaSource {
+  let m = mediaSpec(out[j as usize]);
+  m.mode = MEDIA_OPEN_INFO;
   m.share = j;
   return m;
 }
@@ -423,7 +427,8 @@ export function reloadMedia(p: Project, cache: string, mode: i32, old: mut Media
     if (kind == KIND_IMAGE && mode != MEDIA_OPEN_INFO) {
       const sj = mediaShareOf(p, out, i);
       if (sj >= 0) {
-        out.push(mediaShared(p, cache, i, sj));
+        const sm = mediaShared(out, sj);
+        out.push(sm);
         continue;
       }
     }
@@ -2600,13 +2605,46 @@ function put3dLayer(
   if (alpha <= 0) {
     return;
   }
+  if (c.kind == KIND_TEXT && taClipAnimated(c)) {
+    // 2D の文字（drawText）と同じく、text の行の font= があればそのフォントで描く
+    if (clipOwnFont(c, p)) {
+      let cf = takeClipFont(mut rc, c, p);
+      if (cf.f.ok) {
+        put3dAnimText(mut layers, c, p, idx, lt, cf.f, alpha, mut rc, reg);
+      } else {
+        put3dAnimText(mut layers, c, p, idx, lt, font, alpha, mut rc, reg);
+      }
+      giveFont(mut rc, own cf);
+      return;
+    }
+    put3dAnimText(mut layers, c, p, idx, lt, font, alpha, mut rc, reg);
+    return;
+  }
   const r = clipLayerRect(c, media[idx], p, font, idx, lt, mut rc, reg);
   if (!r.ok) {
     return;
   }
+  // 中身の変わらない画像（効果・マスク・色の調整がない）は、アトラスに入れた層をコマをまたいで使い回す
+  // （大きな絵を毎コマ f32 の層に広げてミップマップを作り直すと、それだけで 1 コマに数百 ms かかる）
+  const still = c.kind == KIND_IMAGE && c.fx.length == 0 && c.masks.length == 0 && !clipGraded(c);
+  const key = `img|${c.file}|${r.w}x${r.h}`;
+  if (still) {
+    const k = t3AtlasFind(mut rc.t3atlas, key);
+    if (k >= 0) {
+      const slot = t3AtlasSlotAt(rc.t3atlas, k);
+      layers.push({ slot, spec: copyLayer3d(c.d3), baseX: (r.x as f64) + (r.w as f64) / 2, baseY: (r.y as f64) + (r.h as f64) / 2, start: c.at, alpha });
+      return;
+    }
+  }
   const n = (r.w * r.h) as u32;
   let layer = takeV4(mut rc, n);
   if (!fillClipLayer(mut layer.b, c, media[mediaPixelsOf(media, idx)], p, cache, idx, st, font, mut rc, fc, reg)) {
+    giveV4(mut rc, own layer);
+    return;
+  }
+  if (still) {
+    const slot = t3AtlasPutKeep(mut rc.t3atlas, key, layer.b, r.w, r.h);
+    layers.push({ slot, spec: copyLayer3d(c.d3), baseX: (r.x as f64) + (r.w as f64) / 2, baseY: (r.y as f64) + (r.h as f64) / 2, start: c.at, alpha });
     giveV4(mut rc, own layer);
     return;
   }
@@ -2642,6 +2680,77 @@ function put3dLayer(
     layers.push({ slot, spec: copyLayer3d(c.d3), baseX: (r.x as f64) + (r.w as f64) / 2, baseY: (r.y as f64) + (r.h as f64) / 2, start: c.at, alpha });
   }
   giveV4(mut rc, own layer);
+}
+
+// テキストアニメーター（anim=）のある文字の 3D の層。字ごとに動かした層（マスク・効果も掛ける）をアトラスに入れる。
+// 回転・拡大の中心は、2D と同じく動かす前の文字の四角の中央にする（字が動いても中心がずれないように、層の中央との差を基準点に足す）。
+function put3dAnimText(
+  layers: mut T3Layer[], c: Clip, p: Project, idx: usize, lt: f64, font: Font, alpha: f32, rc: mut RenderCache, reg: FxReg,
+): void {
+  const base = textClipRect(c, p, font, mut rc.text);
+  if (base.w <= 0 || base.h <= 0) {
+    return;
+  }
+  const pcx = (base.x as f64) + (base.w as f64) / 2.0;
+  const pcy = (base.y as f64) + (base.h as f64) / 2.0;
+  let st = taStyleFromClip(c);
+  st.dur = clipInnerDur(c);
+  let lo = taRenderLayer(p.width, p.height, st, taClipSpec(c, p), font, clipInnerTime(c, lt), mut rc.ta);
+  if (lo.w <= 0 || lo.h <= 0) {
+    return;
+  }
+  const n = (lo.w * lo.h) as u32;
+  if (c.masks.length > 0) {
+    while (rc.masks.length <= idx) {
+      rc.masks.push(mblNewMaskCache());
+    }
+    if (mblBuildMaskCached(mut rc.masks[idx], c.masks, lo.w, lo.h)) {
+      dispatch(mblApplyMask, n, mut lo.layer, rc.masks[idx].mask);
+    }
+  }
+  // 基準点に「文字の四角の中央 − 層の中央」を足す（余白は左右・上下に同じだけ足すので、層の中央は変わらない）
+  let sp = copyLayer3d(c.d3);
+  const dx = pcx - ((lo.x as f64) + (lo.w as f64) / 2.0);
+  const dy = pcy - ((lo.y as f64) + (lo.h as f64) / 2.0);
+  const an = t3TrackClone(sp.tracks[T3L_ANCHOR as usize]);
+  if (an.ts.length == 0) {
+    sp.tracks[T3L_ANCHOR as usize] = t3TrackConst2(dx, dy);
+  } else {
+    // 数だけの基準点（dims 1）は横と縦に同じ値なので、2 つの値に広げてから足す
+    const d = an.dims as usize;
+    let vs: f64[] = [];
+    for (let k: usize = 0; k < an.ts.length; k++) {
+      let vy = an.vs[k * d];
+      if (d >= 2) {
+        vy = an.vs[k * d + 1];
+      }
+      vs.push(an.vs[k * d] + dx);
+      vs.push(vy + dy);
+    }
+    sp.tracks[T3L_ANCHOR as usize] = { dims: 2, ts: an.ts.clone(), vs, hold: an.hold.clone(), ein: an.ein.clone(), eout: an.eout.clone(), stat: an.stat };
+  }
+  const pad = clipFxReach(c, reg);
+  if (c.fx.length > 0 && pad > 0) {
+    const pw = lo.w + 2 * pad;
+    const ph = lo.h + 2 * pad;
+    const pn = (pw * ph) as u32;
+    let big = takeV4(mut rc, pn);
+    let tmp = takeV4(mut rc, pn);
+    dispatch(padCopy, pn, mut big.b, lo.layer, pw as u32, lo.w, lo.h, pad);
+    applyClipFxTmpReg(mut big.b, mut tmp.b, c, pw as u32, ph as u32, reg);
+    const slot = t3AtlasPut(mut rc.t3atlas, big.b, pw, ph);
+    giveV4(mut rc, own big);
+    giveV4(mut rc, own tmp);
+    layers.push({ slot, spec: sp, baseX: pcx, baseY: pcy, start: c.at, alpha });
+    return;
+  }
+  if (c.fx.length > 0) {
+    let tmp = takeV4(mut rc, n);
+    applyClipFxTmpReg(mut lo.layer, mut tmp.b, c, lo.w as u32, lo.h as u32, reg);
+    giveV4(mut rc, own tmp);
+  }
+  const slot = t3AtlasPut(mut rc.t3atlas, lo.layer, lo.w, lo.h);
+  layers.push({ slot, spec: sp, baseX: pcx, baseY: pcy, start: c.at, alpha });
 }
 
 // model の行の .obj を読む（読んだものは rc に置いて使い回す）。rc.meshes の番号を返す。読めなくても置く（ok が false）。
